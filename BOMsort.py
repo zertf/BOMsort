@@ -23,6 +23,19 @@ CUSTOM_ORDER = {
     "S": 13
 }
 
+HELPER_COLUMNS = [
+    "source_row",
+    "empty_partnumber_flag",
+    "fitted_flag",
+    "d_order",
+    "d_prefix",
+    "d_num",
+    "v_group",
+    "v_val",
+]
+
+REQUIRED_COLUMNS = {"Value", "Voltage", "Quantity", "Package", "Designator", "PartNumber", "Fitted"}
+
 def designator_key(designator):
     """
     Extracts a sorting key for the designator.
@@ -30,6 +43,9 @@ def designator_key(designator):
     If the prefix is in the CUSTOM_ORDER mapping then its order is used;
     otherwise, a default value (14) is assigned so that unknown prefixes come last.
     """
+    if pd.isna(designator):
+        designator = ""
+    designator = str(designator).strip()
     match = re.match(r"([A-Za-z]+)(\d+)?", designator)
     if match:
         prefix = match.group(1)
@@ -51,6 +67,8 @@ def parse_value(val):
     where group_indicator is 0 for numeric values and 1 for non-numeric ones.
     (This tuple guarantees that numeric ones sort ahead of non-numeric ones.)
     """
+    if pd.isna(val):
+        return (1, "")
     # Convert to string and replace comma with dot for standard format.
     s = str(val).replace(",", ".")
     # Regex to capture: number (with optional dot) and an optional metric prefix letter
@@ -79,25 +97,126 @@ def load_table_xlsx(filepath):
     """
     Loads an Excel file from the given filepath into a DataFrame.
     Expects the columns: Value, Voltage, Quantity, Package, Designator, PartNumber, Fitted.
+    Additional columns are preserved and sorted together with their rows.
     """
     try:
         df = pd.read_excel(filepath)
-        expected_columns = {"Value", "Voltage", "Quantity", "Package", "Designator", "PartNumber", "Fitted"}
-        if not expected_columns.issubset(set(df.columns)):
+        if not REQUIRED_COLUMNS.issubset(set(df.columns)):
             print(f"Warning: File {filepath} may not have the expected columns.")
         return df
     except Exception as e:
         print(f"Error reading {filepath}: {e}")
         return None
 
+def normalize_cell(value):
+    """
+    Converts BOM cell values to a clean string for comparisons and reporting.
+    """
+    if pd.isna(value):
+        return ""
+    return str(value).strip()
+
+def value_has_multiple_entries(value_text):
+    """
+    Detects whether a Value cell contains multiple comma-separated entries.
+    A decimal-comma number such as '1,2uF' is treated as a single value.
+    """
+    text = normalize_cell(value_text)
+    if "," not in text:
+        return False
+    if re.fullmatch(r"\d+,\d+[A-Za-z%Ωµμ/-]*", text):
+        return False
+    return True
+
+def build_issue_report(df_sorted):
+    """
+    Builds a list of BOM data issues without changing the sorting result.
+    Returns a tuple (issues, total_rows) where issues is a list of dictionaries.
+    """
+    issues = []
+    total_rows = len(df_sorted)
+
+    # Empty PartNumber rows must be reported and sort to the very top.
+    for sorted_row, (_, row) in enumerate(df_sorted.iterrows(), start=2):
+        part_number = normalize_cell(row.get("PartNumber"))
+        if part_number == "":
+            issues.append({
+                "issue": "Empty PartNumber",
+                "unsorted_row": int(row["source_row"]),
+                "sorted_row": sorted_row,
+                "partnumber": "<empty>",
+            })
+
+    # Duplicate PartNumbers are checked separately inside the fitted and not fitted groups.
+    fitted_values = df_sorted["Fitted"].apply(normalize_cell)
+    for fitted_state in ["Fitted", "Not Fitted"]:
+        group_mask = fitted_values.eq(fitted_state)
+        group_part_numbers = df_sorted.loc[group_mask, "PartNumber"].apply(normalize_cell)
+        duplicate_mask = group_part_numbers.ne("") & group_part_numbers.duplicated(keep=False)
+        group_indices = df_sorted.index[group_mask]
+        for idx, is_duplicate in zip(group_indices, duplicate_mask):
+            if not is_duplicate:
+                continue
+            row = df_sorted.loc[idx]
+            issues.append({
+                "issue": f"Duplicate PartNumber within {fitted_state}",
+                "unsorted_row": int(row["source_row"]),
+                "sorted_row": int(idx) + 2,
+                "partnumber": normalize_cell(row.get("PartNumber")),
+            })
+
+    # Rows with multiple values in the specified fields.
+    for column in ["Value", "Voltage", "Package"]:
+        if column == "Value":
+            mask = df_sorted[column].apply(value_has_multiple_entries)
+        else:
+            mask = df_sorted[column].apply(lambda x: "," in normalize_cell(x))
+
+        for idx, row in df_sorted.iterrows():
+            if not mask.iloc[idx]:
+                continue
+            issues.append({
+                "issue": f"Multiple entries in {column}",
+                "unsorted_row": int(row["source_row"]),
+                "sorted_row": int(idx) + 2,
+                "partnumber": normalize_cell(row.get("PartNumber")) or "<empty>",
+            })
+
+    return issues, total_rows
+
+def print_issue_report(df_sorted):
+    """
+    Prints the issue summary for a sorted BOM table.
+    """
+    issues, total_rows = build_issue_report(df_sorted)
+    print(f"Table rows: {total_rows}")
+    print(f"Issues found: {len(issues)}")
+    if not issues:
+        print("No issues were found in this table.")
+        return
+
+    print("Warning: issues were found in this table.")
+    for issue in issues:
+        print(
+            f"- {issue['issue']}: unsorted row {issue['unsorted_row']}, "
+            f"sorted row {issue['sorted_row']}, PartNumber {issue['partnumber']}"
+        )
+
 def sort_dataframe(df):
     """
     Sorts the DataFrame following these priorities:
-    1. Rows where Fitted is "Not Fitted" are moved to the end.
-    2. Sorted by Designator using a custom key.
-    3. Then sorted by Package alphabetically.
-    4. Finally, rows are sorted by Value numerically (if the Value begins with a number).
+    1. Rows with an empty PartNumber are moved to the very top.
+    2. Rows where Fitted is "Not Fitted" are moved to the end.
+    3. Sorted by Designator using a custom key.
+    4. Then sorted by Package alphabetically.
+    5. Finally, rows are sorted by Value numerically (if the Value begins with a number).
     """
+    df = df.copy()
+    df["source_row"] = range(2, len(df) + 2)
+
+    # Empty PartNumber rows must take precedence over all other sort rules.
+    df["empty_partnumber_flag"] = df["PartNumber"].apply(lambda x: 0 if normalize_cell(x) == "" else 1)
+
     # 1. Fitted flag: 0 for fitted rows, 1 for "Not Fitted"
     df["fitted_flag"] = df["Fitted"].apply(lambda x: 1 if x == "Not Fitted" else 0)
 
@@ -114,9 +233,9 @@ def sort_dataframe(df):
 
     # 4. Now perform the sort:
     df_sorted = df.sort_values(
-        by=["fitted_flag", "d_order", "d_prefix", "d_num", "Package", "v_group", "v_val"],
-        ascending=[True, True, True, True, True, True, True]
-    )
+        by=["empty_partnumber_flag", "fitted_flag", "d_order", "d_prefix", "d_num", "Package", "v_group", "v_val"],
+        ascending=[True, True, True, True, True, True, True, True]
+    ).reset_index(drop=True)
     return df_sorted
 
 def export_to_excel(df, filepath):
@@ -125,7 +244,7 @@ def export_to_excel(df, filepath):
     The helper columns used for sorting are dropped.
     The file at filepath is overwritten.
     """
-    cols_to_drop = ["fitted_flag", "d_order", "d_prefix", "d_num", "v_group", "v_val"]
+    cols_to_drop = [col for col in HELPER_COLUMNS if col in df.columns]
     df_export = df.drop(columns=cols_to_drop)
     try:
         df_export.to_excel(filepath, index=False)
@@ -139,7 +258,7 @@ def export_to_pdf(df, filepath):
     A table is built using reportlab's Platypus. The header is styled, and every odd row
     (i.e. row indices 1, 3, 5, etc.) is shaded with light grey.
     """
-    cols_to_drop = ["fitted_flag", "d_order", "d_prefix", "d_num", "v_group", "v_val"]
+    cols_to_drop = [col for col in HELPER_COLUMNS if col in df.columns]
     df_export = df.drop(columns=cols_to_drop)
 
     # Prepare data for table (convert header and rows to string lists)
@@ -189,6 +308,7 @@ def process_file(filepath):
     base, _ = os.path.splitext(filepath)
     pdf_filepath = base + ".pdf"
     export_to_pdf(df_sorted, pdf_filepath)
+    print_issue_report(df_sorted)
 
 def process_folder(folder_path):
     """
@@ -263,6 +383,7 @@ def main():
         pdf_filename = "sorted_output.pdf"
         export_to_excel(df_sorted, excel_filename)
         export_to_pdf(df_sorted, pdf_filename)
+        print_issue_report(df_sorted)
     else:
         print("Invalid mode. Exiting.")
 

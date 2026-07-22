@@ -1,10 +1,12 @@
 import os
 import re
 import sys
+from xml.sax.saxutils import escape
 import pandas as pd
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter, landscape
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph
 
 # Custom ordering for designators
 CUSTOM_ORDER = {
@@ -29,7 +31,6 @@ HELPER_COLUMNS = [
     "fitted_flag",
     "d_order",
     "d_prefix",
-    "d_num",
     "v_group",
     "v_val",
 ]
@@ -128,6 +129,37 @@ def value_has_multiple_entries(value_text):
         return False
     return True
 
+def summarize_component_counts(df_sorted):
+    """
+    Calculates total component counts from the Quantity column.
+    Returns totals for all components, Fitted, and Not Fitted rows.
+    """
+    quantities = pd.to_numeric(df_sorted["Quantity"], errors="coerce").fillna(0)
+    fitted_values = df_sorted["Fitted"].apply(normalize_cell)
+    fitted_total = quantities[fitted_values.eq("Fitted")].sum()
+    not_fitted_total = quantities[fitted_values.eq("Not Fitted")].sum()
+    total_components = quantities.sum()
+    return total_components, fitted_total, not_fitted_total
+
+def format_quantity_total(value):
+    """
+    Formats a quantity total for display.
+    """
+    if pd.isna(value):
+        return "0"
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{float(value):g}"
+
+def format_pdf_cell(value, wrap_style=None):
+    """
+    Formats a PDF table cell and wraps long text when it exceeds 50 characters.
+    """
+    text = normalize_cell(value)
+    if len(text) > 50:
+        return Paragraph(escape(text), wrap_style)
+    return text
+
 def build_issue_report(df_sorted):
     """
     Builds a list of BOM data issues without changing the sorting result.
@@ -189,7 +221,14 @@ def print_issue_report(df_sorted):
     Prints the issue summary for a sorted BOM table.
     """
     issues, total_rows = build_issue_report(df_sorted)
+    total_components, fitted_total, not_fitted_total = summarize_component_counts(df_sorted)
     print(f"Table rows: {total_rows}")
+    print(
+        "Total components: "
+        f"{format_quantity_total(total_components)} "
+        f"(Fitted: {format_quantity_total(fitted_total)}, "
+        f"Not Fitted: {format_quantity_total(not_fitted_total)})"
+    )
     print(f"Issues found: {len(issues)}")
     if not issues:
         print("No issues were found in this table.")
@@ -207,7 +246,7 @@ def sort_dataframe(df):
     Sorts the DataFrame following these priorities:
     1. Rows with an empty PartNumber are moved to the very top.
     2. Rows where Fitted is "Not Fitted" are moved to the end.
-    3. Sorted by Designator using a custom key.
+    3. Sorted by Designator using a custom key based on the letter prefix only.
     4. Then sorted by Package alphabetically.
     5. Finally, rows are sorted by Value numerically (if the Value begins with a number).
     """
@@ -223,7 +262,6 @@ def sort_dataframe(df):
     # 2. Process Designator column:
     df["d_order"] = df["Designator"].apply(lambda x: designator_key(x)[0])
     df["d_prefix"] = df["Designator"].apply(lambda x: designator_key(x)[1])
-    df["d_num"] = df["Designator"].apply(lambda x: designator_key(x)[2])
 
     # 3. Process Value column:
     # The parse_value function returns a tuple: (group, numeric_value or string)
@@ -233,8 +271,9 @@ def sort_dataframe(df):
 
     # 4. Now perform the sort:
     df_sorted = df.sort_values(
-        by=["empty_partnumber_flag", "fitted_flag", "d_order", "d_prefix", "d_num", "Package", "v_group", "v_val"],
-        ascending=[True, True, True, True, True, True, True, True]
+        by=["empty_partnumber_flag", "fitted_flag", "d_order", "d_prefix", "Package", "v_group", "v_val"],
+        ascending=[True, True, True, True, True, True, True],
+        kind="mergesort"
     ).reset_index(drop=True)
     return df_sorted
 
@@ -261,12 +300,23 @@ def export_to_pdf(df, filepath):
     cols_to_drop = [col for col in HELPER_COLUMNS if col in df.columns]
     df_export = df.drop(columns=cols_to_drop)
 
+    styles = getSampleStyleSheet()
+    wrap_style = ParagraphStyle(
+        "BOMWrapCell",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=6,
+        leading=7,
+        alignment=1,
+        splitLongWords=1,
+    )
+
     # Prepare data for table (convert header and rows to string lists)
     data = [list(df_export.columns)]
     for _, row in df_export.iterrows():
-        data.append([str(item) for item in row.tolist()])
+        data.append([format_pdf_cell(item, wrap_style) for item in row.tolist()])
 
-    pdf = SimpleDocTemplate(filepath, pagesize=landscape(letter))
+    pdf = SimpleDocTemplate(filepath, pagesize=landscape(A4))
     table = Table(data)
 
     # Create a base style for the table.
@@ -274,6 +324,7 @@ def export_to_pdf(df, filepath):
         ('BACKGROUND', (0, 0), (-1, 0), colors.lightgrey),  # header row
         ('GRID', (0, 0), (-1, -1), 0.5, colors.black),
         ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('FONTSIZE', (0, 0), (-1, -1), 6),
         ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
         ('BOTTOMPADDING', (0, 0), (-1, 0), 12)
     ])
